@@ -1,0 +1,53 @@
+# /etc/litellm/config.yaml
+# LiteLLM Proxy configuration with stranded tool_calls callback
+---
+
+general_settings:
+  master_key: "sk-litellm-master-key"  # Set via env var in production
+  log_level: "INFO"
+  drop_params: true
+
+guardrails:
+  - guardrail_name: "stranded-tool-calls"
+    litellm_params:
+      guardrail: "callbacks.stranded_tool_calls.StrandedToolCallsCallback"
+      mode: "post_call"
+
+router_settings:
+  allowed_fails: 3
+  cooldown_time: 60
+  num_retries: 3
+  retry_after: 5
+  routing_strategy: "least-busy"
+
+model_list:
+  - model_name: "testmodel1"
+    litellm_params:
+      model: "orcarouter/deepseek/deepseek-v4.1-flash-1214"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "sk-orca-REPLACE_WITH_ACTUAL_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+  - model_name: "testmodel2"
+    litellm_params:
+      model: "orcarouter/glm-5.3-flash"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "sk-orca-REPLACE_WITH_ACTUAL_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+  - model_name: "testmodel3"
+    litellm_params:
+      model: "orcarouter/deepseek/deepseek-v4.1-flash-1214-free"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "sk-orca-REPLACE_WITH_ACTUAL_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+
+# Optional: LiteLLM Proxy server settings
+litellm_settings:
+  max_tokens: 8192
+  temperature: 0.7
+  request_timeout: 60

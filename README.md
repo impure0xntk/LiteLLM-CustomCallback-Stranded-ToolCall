@@ -1,0 +1,170 @@
+# LiteLLM Stranded Tool Calls Guardrail
+
+A LiteLLM custom guardrail that detects and fails stranded `tool_calls` responses from upstream providers, letting the Router count a failed deployment and retry/fallback within the same request.
+
+## Problem
+
+Upstream providers occasionally return HTTP 200 with:
+
+- `finish_reason: "tool_calls"` (OpenAI) or `finish_reason: "tool_use"` (Anthropic-compatible)
+- Zero valid `tool_calls` (empty array, or every tool call missing `id` or `function.name`)
+- No visible text content
+
+LiteLLM treats this as a successful response, so the Router does not retry, does not fall back to another deployment, and does not increment `allowed_fails`. Clients receive an unusable response.
+
+Related: [LiteLLM issue #38535](https://github.com/BerriAI/litellm/issues/38535) requests a `treat_finish_reason_as_failure` option.
+
+## Solution
+
+`StrandedToolCallsCallback` inherits `litellm.integrations.custom_guardrail.CustomGuardrail` and is registered through LiteLLM's `guardrails:` configuration in `post_call` mode.
+
+In LiteLLM 1.108.0:
+
+- A `CustomLogger` deployment hook swallows ordinary exceptions.
+- A `CustomGuardrail` deployment hook re-raises exceptions, so the Router treats the attempt as a deployment failure.
+- `CustomGuardrail.async_post_call_success_deployment_hook` only runs when the request data contains a top-level `guardrails` list and the guardrail's event hook includes `post_call`.
+
+On detection, the guardrail raises `litellm.InternalServerError` (HTTP 500 class), which LiteLLM's Router handles with:
+
+- `allowed_fails` increment
+- deployment cooldown
+- same-request retry/fallback
+
+The callback implements:
+
+| Method | Purpose |
+|---|---|
+| `async_post_call_success_hook` | Non-streaming detection, invoked by the inherited `CustomGuardrail` deployment hook |
+| `async_post_call_streaming_iterator_hook` | Streaming detection for proxy-level iterator hooks; buffers chunks, checks the assembled choice, and re-yields the original chunks |
+
+### LiteLLM 1.108.0 configuration requirements
+
+The callback alone is not enough. The LiteLLM configuration must also attach the guardrail to target model deployments:
+
+1. Define the guardrail under top-level `guardrails:` with `mode: "post_call"`.
+2. Add its name to each target deployment's `litellm_params.guardrails`.
+
+LiteLLM's Proxy moves a request body's top-level `guardrails` field into metadata before calling the Router. The deployment hook checks top-level `request_data["guardrails"]`, so attaching `litellm_params.guardrails` to the target deployments makes the Router pass that list at the top level. `default_on: true` alone is not sufficient for this deployment hook. When calling the Router directly, passing `guardrails=["stranded-tool-calls"]` to `router.acompletion(...)` also satisfies the check.
+
+Do not register this guardrail through `custom_callbacks:`; that path does not provide the `CustomGuardrail` deployment-hook exception propagation needed for Router retry/fallback.
+
+## Detection Logic
+
+Returns `True` iff any choice has all of:
+
+1. `finish_reason` in `("tool_calls", "tool_use")` (case-insensitive, trimmed)
+2. No visible content: `message.content` is `None`, empty/whitespace-only, or a list with no non-whitespace `text` fields
+3. No valid tool calls: `message.tool_calls` is missing/empty, or every tool call lacks a non-empty `id` or non-empty `function.name`
+
+Detection errors fail open (return `False`) so a malformed response does not block normal traffic.
+
+## Configuration
+
+```yaml
+# /etc/litellm/config.yaml
+general_settings:
+  master_key: "sk-litellm-master-key"
+  log_level: "INFO"
+  drop_params: true
+
+guardrails:
+  - guardrail_name: "stranded-tool-calls"
+    litellm_params:
+      guardrail: "callbacks.stranded_tool_calls.StrandedToolCallsCallback"
+      mode: "post_call"
+
+router_settings:
+  allowed_fails: 3
+  cooldown_time: 60
+  num_retries: 3
+  retry_after: 5
+  routing_strategy: "least-busy"
+
+model_list:
+  - model_name: "my/free-balance"
+    litellm_params:
+      model: "orcarouter/deepseek/deepseek-v4.1-flash-1214"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "os.environ/ORCAROUTER_API_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+  - model_name: "my/free-balance"
+    litellm_params:
+      model: "orcarouter/glm-5.3-flash"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "os.environ/ORCAROUTER_API_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+  - model_name: "my/free-balance"
+    litellm_params:
+      model: "orcarouter/deepseek/deepseek-v4.1-flash-1214-free"
+      api_base: "https://api.orcarouter.ai/v1"
+      api_key: "os.environ/ORCAROUTER_API_KEY"
+      timeout: 60
+      guardrails:
+        - "stranded-tool-calls"
+```
+
+The custom guardrail path is resolved relative to the directory containing `config.yaml`. With `/etc/litellm/config.yaml`, LiteLLM loads `/etc/litellm/callbacks/stranded_tool_calls.py` and instantiates `StrandedToolCallsCallback`.
+
+## Installation
+
+Copy the callback next to the LiteLLM configuration:
+
+```bash
+sudo mkdir -p /etc/litellm/callbacks
+sudo cp callbacks/stranded_tool_calls.py /etc/litellm/callbacks/
+```
+
+Then add the `guardrails:` entry and the per-deployment `guardrails` list shown above to `/etc/litellm/config.yaml`.
+
+Validate the configuration:
+
+```bash
+litellm --config /etc/litellm/config.yaml --validate
+```
+
+## Testing
+
+The test suite uses the real LiteLLM 1.108.0 Router and verifies:
+
+- A stranded response raises `litellm.InternalServerError` through the `CustomGuardrail` deployment hook instead of being swallowed.
+- The Router falls back to a healthy model within the same request.
+- `fail_calls` increments and the failed deployment enters cooldown.
+- A healthy response passes through without cooldown.
+- Without a top-level `guardrails` list, the guardrail does not run.
+- Streaming chunk assembly and detection behavior.
+- `config.yaml` registers the guardrail under `guardrails:` and attaches it to target deployments.
+
+Run with pytest or directly:
+
+```bash
+pytest tests/test_stranded_tool_calls.py -v
+
+# Direct runner (no pytest required)
+python tests/test_stranded_tool_calls.py
+```
+
+The tests set `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing LiteLLM so they do not fetch the remote model cost map.
+
+## Known Limitations
+
+### Streaming does not trigger Router retry/fallback in LiteLLM 1.108.0
+
+For streaming calls, LiteLLM 1.108.0's `_call_post_streaming_deployment_hook` catches all exceptions, including those from `CustomGuardrail`, and returns the chunk. Therefore a raising guardrail cannot trigger Router retry or same-request fallback for a normal streaming response. The callback still provides proxy-level streaming detection through `async_post_call_streaming_iterator_hook` (which buffers and checks the assembled stream and re-yields original chunks), but Router-level `allowed_fails`/cooldown/fallback behavior is only guaranteed for non-streaming deployments.
+
+### Proxy request-body `guardrails` placement
+
+Because the deployment hook checks top-level `request_data["guardrails"]`, configure target deployments with `litellm_params.guardrails`. Request-body `guardrails` alone is moved to metadata by the Proxy and does not satisfy the deployment hook check in LiteLLM 1.108.0.
+
+## Requirements
+
+- Python 3.11+
+- LiteLLM 1.108.0+
+- No runtime dependencies beyond LiteLLM and the Python standard library
+
+## License
+
+Apache-2.0
