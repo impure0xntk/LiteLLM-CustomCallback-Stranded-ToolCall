@@ -157,21 +157,37 @@ class StrandedToolCallsCallback(CustomGuardrail):
         return response
 
     def _assemble_streaming_response(self, chunks: list[Any]) -> dict[str, Any]:
-        """Assemble streaming chunks into the minimum response needed for detection."""
-        finish_reason: str | None = None
-        content_parts: list[str] = []
-        tool_calls_by_index: dict[int, dict[str, Any]] = {}
-        next_index = 0
+        """Assemble streaming chunks independently per choice index."""
+        acc_by_choice: dict[int, dict[str, Any]] = {}
 
         for chunk in chunks:
             choices = self._field(chunk, "choices")
             if not choices:
                 continue
 
-            for choice in choices:
+            for position, choice in enumerate(choices):
+                choice_index = self._field(choice, "index")
+                if choice_index is None:
+                    choice_index = position
+                else:
+                    try:
+                        choice_index = int(choice_index)
+                    except (TypeError, ValueError):
+                        choice_index = position
+
+                accumulator = acc_by_choice.setdefault(
+                    choice_index,
+                    {
+                        "finish_reason": None,
+                        "content_parts": [],
+                        "tool_calls": {},
+                        "next_tool_index": 0,
+                    },
+                )
+
                 chunk_finish_reason = self._extract_finish_reason(choice)
                 if chunk_finish_reason and chunk_finish_reason.strip():
-                    finish_reason = chunk_finish_reason
+                    accumulator["finish_reason"] = chunk_finish_reason
 
                 delta = self._extract_delta(choice)
                 if delta is None:
@@ -180,16 +196,17 @@ class StrandedToolCallsCallback(CustomGuardrail):
                 delta_content = self._field(delta, "content")
                 if isinstance(delta_content, str):
                     if delta_content:
-                        content_parts.append(delta_content)
+                        accumulator["content_parts"].append(delta_content)
                 elif isinstance(delta_content, list):
                     for part in delta_content:
                         text = self._text_from_content_part(part)
                         if text:
-                            content_parts.append(text)
+                            accumulator["content_parts"].append(text)
 
                 for tc in self._get_tool_calls_from_delta(delta) or []:
                     idx = self._field(tc, "index")
                     tc_id = self._field(tc, "id")
+                    tool_calls_by_index = accumulator["tool_calls"]
                     if idx is None:
                         existing_idx = next(
                             (
@@ -199,15 +216,19 @@ class StrandedToolCallsCallback(CustomGuardrail):
                             ),
                             None,
                         )
-                        idx = existing_idx if existing_idx is not None else next_index
+                        idx = (
+                            existing_idx
+                            if existing_idx is not None
+                            else accumulator["next_tool_index"]
+                        )
                         if existing_idx is None:
-                            next_index += 1
+                            accumulator["next_tool_index"] += 1
                     elif not isinstance(idx, int):
                         try:
                             idx = int(idx)
                         except (TypeError, ValueError):
-                            idx = next_index
-                            next_index += 1
+                            idx = accumulator["next_tool_index"]
+                            accumulator["next_tool_index"] += 1
 
                     entry = tool_calls_by_index.setdefault(idx, {})
                     if tc_id:
@@ -226,33 +247,37 @@ class StrandedToolCallsCallback(CustomGuardrail):
                             else:
                                 entry["arguments"] = arguments
 
-        assembled_tool_calls = []
-        for idx in sorted(tool_calls_by_index):
-            entry = tool_calls_by_index[idx]
-            tool_call: dict[str, Any] = {}
-            if entry.get("id"):
-                tool_call["id"] = entry["id"]
-            function: dict[str, Any] = {}
-            if entry.get("name"):
-                function["name"] = entry["name"]
-            if entry.get("arguments") is not None:
-                function["arguments"] = entry["arguments"]
-            if function:
-                tool_call["function"] = function
-            if tool_call:
-                assembled_tool_calls.append(tool_call)
+        assembled_choices = []
+        for choice_index in sorted(acc_by_choice):
+            accumulator = acc_by_choice[choice_index]
+            assembled_tool_calls = []
+            for idx in sorted(accumulator["tool_calls"]):
+                entry = accumulator["tool_calls"][idx]
+                tool_call: dict[str, Any] = {}
+                if entry.get("id"):
+                    tool_call["id"] = entry["id"]
+                function: dict[str, Any] = {}
+                if entry.get("name"):
+                    function["name"] = entry["name"]
+                if entry.get("arguments") is not None:
+                    function["arguments"] = entry["arguments"]
+                if function:
+                    tool_call["function"] = function
+                if tool_call:
+                    assembled_tool_calls.append(tool_call)
 
-        return {
-            "choices": [
+            assembled_choices.append(
                 {
-                    "finish_reason": finish_reason,
+                    "index": choice_index,
+                    "finish_reason": accumulator["finish_reason"],
                     "message": {
-                        "content": "".join(content_parts) or None,
+                        "content": "".join(accumulator["content_parts"]) or None,
                         "tool_calls": assembled_tool_calls,
                     },
                 }
-            ]
-        }
+            )
+
+        return {"choices": assembled_choices}
 
     async def async_post_call_streaming_iterator_hook(
         self,

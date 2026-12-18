@@ -24,18 +24,18 @@ In LiteLLM 1.108.0:
 - A `CustomGuardrail` deployment hook re-raises exceptions, so the Router treats the attempt as a deployment failure.
 - `CustomGuardrail.async_post_call_success_deployment_hook` only runs when the request data contains a top-level `guardrails` list and the guardrail's event hook includes `post_call`.
 
-On detection, the guardrail raises `litellm.InternalServerError` (HTTP 500 class), which LiteLLM's Router handles with:
+On detection, the guardrail raises `litellm.InternalServerError` (HTTP 500 class), which LiteLLM's Router handles as a deployment failure:
 
-- `allowed_fails` increment
-- deployment cooldown
-- same-request retry/fallback
+- Every stranded response increments the selected deployment's failure count.
+- The deployment enters cooldown only after the configured `allowed_fails` threshold is exceeded.
+- Same-request retry/fallback follows the Router's `num_retries`, `fallbacks`, `routing_strategy`, and cooldown state.
 
 The callback implements:
 
 | Method | Purpose |
 |---|---|
 | `async_post_call_success_hook` | Non-streaming detection, invoked by the inherited `CustomGuardrail` deployment hook |
-| `async_post_call_streaming_iterator_hook` | Streaming detection for proxy-level iterator hooks; buffers chunks, checks the assembled choice, and re-yields the original chunks |
+| `async_post_call_streaming_iterator_hook` | Streaming detection for proxy-level iterator hooks; buffers chunks, assembles each choice independently by `choice.index`, checks the result, and re-yields the original chunks |
 
 ### LiteLLM 1.108.0 configuration requirements
 
@@ -111,7 +111,15 @@ The custom guardrail path is resolved relative to the directory containing `conf
 
 ## Installation
 
-Copy the callback next to the LiteLLM configuration:
+Option 1: install the Python package (provides `callbacks.stranded_tool_calls.StrandedToolCallsCallback`):
+
+```bash
+pip install .
+```
+
+With the package installed, `guardrail: "callbacks.stranded_tool_calls.StrandedToolCallsCallback"` resolves through Python import even when the file is not copied next to `config.yaml`.
+
+Option 2: copy the callback next to the LiteLLM configuration:
 
 ```bash
 sudo mkdir -p /etc/litellm/callbacks
@@ -132,10 +140,11 @@ The test suite uses the real LiteLLM 1.108.0 Router and verifies:
 
 - A stranded response raises `litellm.InternalServerError` through the `CustomGuardrail` deployment hook instead of being swallowed.
 - The Router falls back to a healthy model within the same request.
-- `fail_calls` increments and the failed deployment enters cooldown.
+- Same-model-group retries switch to another healthy deployment after the failed deployment enters cooldown.
+- `fail_calls` increments and cooldown follows the configured `allowed_fails` threshold.
 - A healthy response passes through without cooldown.
 - Without a top-level `guardrails` list, the guardrail does not run.
-- Streaming chunk assembly and detection behavior.
+- Streaming chunk assembly and detection behavior, including independent multiple-choice assembly by `choice.index`.
 - `config.yaml` registers the guardrail under `guardrails:` and attaches it to target deployments.
 
 Run with pytest or directly:
@@ -155,6 +164,12 @@ The tests set `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing LiteLLM so th
 
 For streaming calls, LiteLLM 1.108.0's `_call_post_streaming_deployment_hook` catches all exceptions, including those from `CustomGuardrail`, and returns the chunk. Therefore a raising guardrail cannot trigger Router retry or same-request fallback for a normal streaming response. The callback still provides proxy-level streaming detection through `async_post_call_streaming_iterator_hook` (which buffers and checks the assembled stream and re-yields original chunks), but Router-level `allowed_fails`/cooldown/fallback behavior is only guaranteed for non-streaming deployments.
 
+Streaming detection must buffer the whole response before deciding, which increases time-to-first-token and memory usage in proportion to the response size. This is a deliberate trade-off for complete stranded-response detection.
+
+### Same-group retries depend on cooldown and routing strategy
+
+With `routing_strategy: "least-busy"`, an unhealthy deployment may be selected again on retries until its failure count exceeds `allowed_fails` and it enters cooldown. Size `num_retries` and `allowed_fails` accordingly when relying on same-group retry rather than cross-group `fallbacks`.
+
 ### Proxy request-body `guardrails` placement
 
 Because the deployment hook checks top-level `request_data["guardrails"]`, configure target deployments with `litellm_params.guardrails`. Request-body `guardrails` alone is moved to metadata by the Proxy and does not satisfy the deployment hook check in LiteLLM 1.108.0.
@@ -162,7 +177,7 @@ Because the deployment hook checks top-level `request_data["guardrails"]`, confi
 ## Requirements
 
 - Python 3.11+
-- LiteLLM 1.108.0+
+- LiteLLM 1.108.0 (`litellm>=1.108.0,<1.109.0`; verified against 1.108.0)
 - No runtime dependencies beyond LiteLLM and the Python standard library
 
 ## License

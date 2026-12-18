@@ -10,7 +10,7 @@ readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = [
-    "litellm>=1.108.0",
+    "litellm>=1.108.0,<1.109.0",
 ]
 authors = [
     {name = "impure0xntk"},
@@ -18,7 +18,7 @@ authors = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Libraries :: Python Modules",
@@ -31,8 +31,8 @@ dev = [
     "pyyaml>=6.0",
 ]
 
-[tool.setuptools.packages.find]
-where = ["callbacks"]
+[tool.setuptools]
+packages = ["callbacks"]
 
 [tool.ruff]
 line-length = 100

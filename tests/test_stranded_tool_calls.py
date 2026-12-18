@@ -10,6 +10,7 @@ Or directly:
 """
 
 import asyncio
+import importlib
 import os
 import sys
 import traceback
@@ -20,14 +21,15 @@ from typing import Any
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "callbacks"))
+sys.path.insert(0, str(ROOT))
 
 import litellm  # noqa: E402
-import stranded_tool_calls  # noqa: E402
 from litellm import CustomLLM, Router  # noqa: E402
 from litellm.integrations.custom_guardrail import CustomGuardrail  # noqa: E402
 from litellm.router_utils.cooldown_handlers import get_cooldown_deployments  # noqa: E402
 from litellm.types.utils import Choices, Message, ModelResponse  # noqa: E402
+
+from callbacks import stranded_tool_calls  # noqa: E402
 
 GUARDRAIL_NAME = "stranded-tool-calls"
 TEST_PROVIDER = "stranded-test"
@@ -94,8 +96,11 @@ def _router_environment(
     *,
     attach_guardrails: bool = True,
     fallback: bool = True,
+    same_group: bool = False,
     allowed_fails: int = 0,
     cooldown_time: int = 60,
+    num_retries: int = 0,
+    routing_strategy: str = "simple-shuffle",
 ):
     old_callbacks = list(litellm.callbacks)
     old_provider_map = getattr(litellm, "custom_provider_map", None)
@@ -119,22 +124,41 @@ def _router_environment(
         bad_params["guardrails"] = [GUARDRAIL_NAME]
         good_params["guardrails"] = [GUARDRAIL_NAME]
 
+    if same_group:
+        model_list = [
+            {
+                "model_name": "shared-group",
+                "litellm_params": bad_params,
+                "model_info": {"id": "bad-deployment"},
+            },
+            {
+                "model_name": "shared-group",
+                "litellm_params": good_params,
+                "model_info": {"id": "good-deployment"},
+            },
+        ]
+        fallbacks = []
+    else:
+        model_list = [
+            {
+                "model_name": "bad-group",
+                "litellm_params": bad_params,
+                "model_info": {"id": "bad-deployment"},
+            },
+            {
+                "model_name": "good-group",
+                "litellm_params": good_params,
+                "model_info": {"id": "good-deployment"},
+            },
+        ]
+        fallbacks = [{"bad-group": ["good-group"]}] if fallback else []
+
     try:
         router = Router(
-            model_list=[
-                {
-                    "model_name": "bad-group",
-                    "litellm_params": bad_params,
-                    "model_info": {"id": "bad-deployment"},
-                },
-                {
-                    "model_name": "good-group",
-                    "litellm_params": good_params,
-                    "model_info": {"id": "good-deployment"},
-                },
-            ],
-            fallbacks=[{"bad-group": ["good-group"]}] if fallback else [],
-            num_retries=0,
+            model_list=model_list,
+            fallbacks=fallbacks,
+            routing_strategy=routing_strategy,
+            num_retries=num_retries,
             allowed_fails=allowed_fails,
             cooldown_time=cooldown_time,
         )
@@ -481,6 +505,65 @@ def test_router_fallback_on_stranded_response() -> None:
         assert "bad-deployment" in cooldown
 
 
+def test_router_same_group_retry_switches_to_healthy_deployment() -> None:
+    guardrail = _make_guardrail()
+    handler = _RoutingTestLLM()
+
+    with _router_environment(
+        guardrail,
+        handler,
+        same_group=True,
+        fallback=False,
+        allowed_fails=1,
+        cooldown_time=60,
+        num_retries=3,
+        routing_strategy="least-busy",
+    ) as router:
+        response = asyncio.run(
+            router.acompletion(
+                model="shared-group",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+        )
+        assert response.choices[0].message.content == "fallback healthy"
+        assert handler.calls == ["bad", "bad", "good"]
+        assert sum(router.fail_calls.values()) == 2
+        assert "bad-deployment" in get_cooldown_deployments(
+            litellm_router_instance=router,
+            parent_otel_span=None,
+        )
+
+
+def test_router_first_failure_increments_fail_count_without_immediate_cooldown() -> None:
+    guardrail = _make_guardrail()
+    handler = _RoutingTestLLM()
+
+    with _router_environment(
+        guardrail,
+        handler,
+        same_group=True,
+        fallback=False,
+        allowed_fails=3,
+        cooldown_time=60,
+        num_retries=0,
+        routing_strategy="least-busy",
+    ) as router:
+        _assert_raises(
+            litellm.InternalServerError,
+            lambda: asyncio.run(
+                router.acompletion(
+                    model="shared-group",
+                    messages=[{"role": "user", "content": "hello"}],
+                )
+            ),
+        )
+        assert sum(router.fail_calls.values()) == 1
+        assert (
+            get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+            == []
+        )
+
+
 def test_router_returns_healthy_response_without_failures() -> None:
     guardrail = _make_guardrail()
     handler = _RoutingTestLLM()
@@ -639,6 +722,79 @@ def test_assemble_streaming_content_is_not_stranded() -> None:
     assert callback._is_stranded_tool_calls(assembled) is False
 
 
+def test_assemble_streaming_multiple_choices_are_independent() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": None,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "call_0", "function": {"name": "func_0"}}
+                        ]
+                    },
+                },
+                {
+                    "index": 1,
+                    "finish_reason": None,
+                    "delta": {"content": "only choice one"},
+                },
+            ]
+        },
+        {
+            "choices": [
+                {"index": 0, "finish_reason": "tool_calls", "delta": {}},
+                {"index": 1, "finish_reason": "stop", "delta": {}},
+            ]
+        },
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    assert len(assembled["choices"]) == 2
+    choice_zero, choice_one = assembled["choices"]
+    assert choice_zero["index"] == 0
+    assert choice_zero["finish_reason"] == "tool_calls"
+    assert choice_zero["message"]["content"] is None
+    assert choice_zero["message"]["tool_calls"][0]["id"] == "call_0"
+    assert choice_one["index"] == 1
+    assert choice_one["finish_reason"] == "stop"
+    assert choice_one["message"]["content"] == "only choice one"
+    assert choice_one["message"]["tool_calls"] == []
+    assert callback._is_stranded_tool_calls(assembled) is False
+
+
+def test_assemble_streaming_multiple_choices_detects_stranded_choice() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "call_0", "function": {"name": "func_0"}}
+                        ]
+                    },
+                },
+                {
+                    "index": 1,
+                    "finish_reason": "tool_calls",
+                    "delta": {"tool_calls": []},
+                },
+            ]
+        }
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    assert len(assembled["choices"]) == 2
+    assert assembled["choices"][0]["message"]["tool_calls"][0]["id"] == "call_0"
+    assert assembled["choices"][1]["message"]["tool_calls"] == []
+    assert callback._is_stranded_tool_calls(assembled) is True
+
+
 def test_streaming_iterator_hook_raises_for_stranded_response() -> None:
     callback = _make_guardrail()
     chunks = [
@@ -691,6 +847,9 @@ def test_config_uses_guardrails_and_applies_to_target_models() -> None:
     params = matching[0]["litellm_params"]
     assert params["guardrail"] == "callbacks.stranded_tool_calls.StrandedToolCallsCallback"
     assert params["mode"] == "post_call"
+    module_path, class_name = params["guardrail"].rsplit(".", 1)
+    guardrail_class = getattr(importlib.import_module(module_path), class_name)
+    assert issubclass(guardrail_class, CustomGuardrail)
 
     for deployment in config["model_list"]:
         assert GUARDRAIL_NAME in deployment["litellm_params"].get("guardrails", [])

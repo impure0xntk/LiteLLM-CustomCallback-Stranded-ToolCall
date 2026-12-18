@@ -29,10 +29,11 @@
           propagatedBuildInputs = [
             pythonPackages.litellm
           ];
+          pythonImportsCheck = [ "callbacks.stranded_tool_calls" ];
           doCheck = false;
           meta = with pkgs.lib; {
             description = "LiteLLM callback to detect stranded tool_calls responses";
-            license = licenses.mit;
+            license = licenses.asl20;
             maintainers = [ maintainers.impure0xntk ];
           };
         };
@@ -59,7 +60,7 @@
             pkgs.git
           ];
           shellHook = ''
-            export PYTHONPATH="$${PWD}/callbacks:$${PYTHONPATH}"
+            export PYTHONPATH="$PWD:$PYTHONPATH"
             echo "🐍 LiteLLM Callback Dev Shell"
             echo "  Run tests: python tests/test_stranded_tool_calls.py"
             echo "  Validate config: python -c \"import yaml; print(yaml.safe_load(open('config.yaml')))\""
