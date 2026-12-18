@@ -13,15 +13,18 @@ import asyncio
 import importlib
 import os
 import sys
+import tempfile
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+os.environ.setdefault("LITELLM_DONT_SHOW_FEEDBACK_BOX", "True")
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+if os.environ.get("STRANDED_TEST_USE_INSTALLED_PACKAGE") != "1":
+    sys.path.insert(0, str(ROOT))
 
 import litellm  # noqa: E402
 from litellm import CustomLLM, Router  # noqa: E402
@@ -33,6 +36,30 @@ from callbacks import stranded_tool_calls  # noqa: E402
 
 GUARDRAIL_NAME = "stranded-tool-calls"
 TEST_PROVIDER = "stranded-test"
+PROXY_CALLBACK_LIST_NAMES = (
+    "callbacks",
+    "success_callback",
+    "_async_success_callback",
+    "failure_callback",
+    "_async_failure_callback",
+)
+PROXY_GLOBAL_NAMES = (
+    "llm_router",
+    "llm_model_list",
+    "general_settings",
+    "master_key",
+    "user_model",
+    "user_api_base",
+    "user_debug",
+    "user_detailed_debug",
+    "user_user_max_tokens",
+    "user_request_timeout",
+    "user_temperature",
+    "user_headers",
+    "experimental",
+    "user_custom_auth",
+    "prisma_client",
+)
 
 
 class _Obj:
@@ -87,6 +114,47 @@ class _RoutingTestLLM(CustomLLM):
         if "bad" in model:
             return _stranded_response(model="bad")
         return _make_response(finish_reason="stop", content="fallback healthy", model="good")
+
+    async def astreaming(self, *args: Any, **kwargs: Any):
+        model = str(kwargs.get("model") or (args[0] if args else ""))
+        self.calls.append(model)
+        if "bad" in model:
+            yield {
+                "text": "",
+                "tool_use": None,
+                "is_finished": True,
+                "finish_reason": "tool_calls",
+                "usage": None,
+                "index": 0,
+            }
+            return
+
+        yield {
+            "text": "",
+            "tool_use": {
+                "index": 0,
+                "id": "call_",
+                "type": "function",
+                "function": {"name": "get_", "arguments": ""},
+            },
+            "is_finished": False,
+            "finish_reason": "",
+            "usage": None,
+            "index": 0,
+        }
+        yield {
+            "text": "",
+            "tool_use": {
+                "index": 0,
+                "id": "abc123",
+                "type": "function",
+                "function": {"name": "weather", "arguments": "{}"},
+            },
+            "is_finished": True,
+            "finish_reason": "tool_calls",
+            "usage": None,
+            "index": 0,
+        }
 
 
 @contextmanager
@@ -187,6 +255,137 @@ def _collect_stream(guardrail, chunks: list[Any], request_data: dict[str, Any]) 
         return collected
 
     return asyncio.run(collect())
+
+
+def _skip_proxy_test(reason: str) -> None:
+    if "pytest" in sys.modules:
+        import pytest
+
+        pytest.skip(reason)
+        return
+    print(f"[SKIP] {reason}")
+
+
+def _deployment(model_name: str, provider_model: str, deployment_id: str) -> dict[str, Any]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": f"{TEST_PROVIDER}/{provider_model}",
+            "api_key": "test-key",
+            "guardrails": [GUARDRAIL_NAME],
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _proxy_config(
+    model_list: list[dict[str, Any]],
+    router_settings: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "general_settings": {
+            "master_key": "sk-test-master",
+            "log_level": "INFO",
+        },
+        "guardrails": [
+            {
+                "guardrail_name": GUARDRAIL_NAME,
+                "litellm_params": {
+                    "guardrail": ("callbacks.stranded_tool_calls.StrandedToolCallsCallback"),
+                    "mode": "post_call",
+                },
+            }
+        ],
+        "router_settings": router_settings,
+        "model_list": model_list,
+    }
+
+
+@contextmanager
+def _proxy_environment(
+    handler: _RoutingTestLLM,
+    config: dict[str, Any],
+    *,
+    restore_callbacks: list[Any] | None = None,
+):
+    import yaml
+    from litellm.proxy import proxy_server as ps
+
+    old_callbacks = list(restore_callbacks if restore_callbacks is not None else litellm.callbacks)
+    old_callback_lists = {
+        name: list(getattr(litellm, name))
+        for name in PROXY_CALLBACK_LIST_NAMES
+        if name != "callbacks" and isinstance(getattr(litellm, name, None), list)
+    }
+    old_provider_map = getattr(litellm, "custom_provider_map", None)
+    old_custom_providers = list(getattr(litellm, "_custom_providers", []))
+    old_proxy_globals = {
+        name: getattr(ps, name) for name in PROXY_GLOBAL_NAMES if hasattr(ps, name)
+    }
+
+    litellm.custom_provider_map = [{"provider": TEST_PROVIDER, "custom_handler": handler}]
+    if hasattr(litellm, "_custom_providers"):
+        litellm._custom_providers = [*old_custom_providers, TEST_PROVIDER]
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_path = Path(tmpdir) / "config.yaml"
+            config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+            asyncio.run(ps.initialize(config=str(config_path)))
+            yield ps
+    finally:
+        for name, value in old_proxy_globals.items():
+            setattr(ps, name, value)
+        litellm.callbacks[:] = old_callbacks
+        for name, value in old_callback_lists.items():
+            current = getattr(litellm, name)
+            if isinstance(current, list):
+                current[:] = value
+            else:
+                setattr(litellm, name, value)
+        if old_provider_map is not None:
+            litellm.custom_provider_map = old_provider_map
+        if hasattr(litellm, "_custom_providers"):
+            litellm._custom_providers = old_custom_providers
+
+
+async def _proxy_chat_request(ps: Any, model: str) -> Any:
+    import httpx
+
+    transport = httpx.ASGITransport(app=ps.app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        trust_env=False,
+    ) as client:
+        return await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-test-master"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+
+
+async def _proxy_stream_request(ps: Any, model: str) -> Any:
+    import httpx
+
+    transport = httpx.ASGITransport(app=ps.app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        trust_env=False,
+    ) as client:
+        return await client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-test-master"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -655,6 +854,129 @@ def test_router_pre_call_mode_does_not_detect_on_success() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Proxy HTTP integration tests (LiteLLM 1.108.0)
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_http_fallback_uses_configured_guardrail() -> None:
+    old_callbacks = list(litellm.callbacks)
+    try:
+        import httpx  # noqa: F401
+        import yaml  # noqa: F401
+        from litellm.proxy import proxy_server as ps
+    except ImportError as exc:
+        _skip_proxy_test(f"Proxy HTTP integration test requires LiteLLM proxy deps: {exc}")
+        return
+
+    handler = _RoutingTestLLM()
+    config = _proxy_config(
+        [
+            _deployment("bad-group", "bad", "bad-deployment"),
+            _deployment("good-group", "good", "good-deployment"),
+        ],
+        {
+            "fallbacks": [{"bad-group": ["good-group"]}],
+            "num_retries": 0,
+        },
+    )
+
+    with _proxy_environment(handler, config, restore_callbacks=old_callbacks):
+        registered = [
+            callback
+            for callback in litellm.callbacks
+            if isinstance(callback, stranded_tool_calls.StrandedToolCallsCallback)
+        ]
+        assert len(registered) == 1
+
+        response = asyncio.run(_proxy_chat_request(ps, "bad-group"))
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "fallback healthy"
+        assert handler.calls == ["bad", "good"]
+
+
+def test_proxy_http_same_group_retry_switches_to_healthy_deployment() -> None:
+    old_callbacks = list(litellm.callbacks)
+    try:
+        import httpx  # noqa: F401
+        import yaml  # noqa: F401
+        from litellm.proxy import proxy_server as ps
+    except ImportError as exc:
+        _skip_proxy_test(f"Proxy HTTP integration test requires LiteLLM proxy deps: {exc}")
+        return
+
+    handler = _RoutingTestLLM()
+    config = _proxy_config(
+        [
+            _deployment("shared-group", "bad", "bad-deployment"),
+            _deployment("shared-group", "good", "good-deployment"),
+        ],
+        {
+            "allowed_fails": 0,
+            "cooldown_time": 60,
+            "num_retries": 3,
+            "routing_strategy": "least-busy",
+        },
+    )
+
+    with _proxy_environment(handler, config, restore_callbacks=old_callbacks):
+        response = asyncio.run(_proxy_chat_request(ps, "shared-group"))
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "fallback healthy"
+        assert handler.calls == ["bad", "good"]
+
+
+def test_proxy_http_streaming_valid_split_tool_call_passes() -> None:
+    old_callbacks = list(litellm.callbacks)
+    try:
+        import httpx  # noqa: F401
+        import yaml  # noqa: F401
+        from litellm.proxy import proxy_server as ps
+    except ImportError as exc:
+        _skip_proxy_test(f"Proxy HTTP integration test requires LiteLLM proxy deps: {exc}")
+        return
+
+    handler = _RoutingTestLLM()
+    config = _proxy_config(
+        [_deployment("stream-good-group", "good", "good-stream-deployment")],
+        {"num_retries": 0},
+    )
+
+    with _proxy_environment(handler, config, restore_callbacks=old_callbacks):
+        response = asyncio.run(_proxy_stream_request(ps, "stream-good-group"))
+        assert response.status_code == 200, response.text
+        assert '"get_"' in response.text
+        assert '"weather"' in response.text
+        assert "[DONE]" in response.text
+        assert '"error"' not in response.text
+        assert handler.calls == ["good"]
+
+
+def test_proxy_http_streaming_stranded_response_is_rejected() -> None:
+    old_callbacks = list(litellm.callbacks)
+    try:
+        import httpx  # noqa: F401
+        import yaml  # noqa: F401
+        from litellm.proxy import proxy_server as ps
+    except ImportError as exc:
+        _skip_proxy_test(f"Proxy HTTP integration test requires LiteLLM proxy deps: {exc}")
+        return
+
+    handler = _RoutingTestLLM()
+    config = _proxy_config(
+        [_deployment("stream-bad-group", "bad", "bad-stream-deployment")],
+        {"num_retries": 0},
+    )
+
+    with _proxy_environment(handler, config, restore_callbacks=old_callbacks):
+        response = asyncio.run(_proxy_stream_request(ps, "stream-bad-group"))
+        assert response.status_code == 500, response.text
+        error_message = response.json()["error"]["message"]
+        assert "Upstream returned finish_reason=tool_calls" in error_message
+        assert "[DONE]" not in response.text
+        assert handler.calls == ["bad"]
+
+
+# ---------------------------------------------------------------------------
 # Streaming assembly tests
 # ---------------------------------------------------------------------------
 
@@ -700,6 +1022,174 @@ def test_assemble_streaming_accumulates_tool_calls_across_chunks() -> None:
     tool_calls = assembled["choices"][0]["message"]["tool_calls"]
     assert [tc["id"] for tc in tool_calls] == ["call_1", "call_2"]
     assert tool_calls[0]["function"]["arguments"] == '{"a":1}'
+
+
+def test_assemble_streaming_concatenates_split_id_and_name_with_index() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": None,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_",
+                                "function": {"name": "get_"},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "abc123",
+                                "function": {"name": "weather"},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    tool_calls = assembled["choices"][0]["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "call_abc123"
+    assert tool_calls[0]["function"]["name"] == "get_weather"
+    assert callback._is_stranded_tool_calls(assembled) is False
+
+
+def test_assemble_streaming_concatenates_split_id_and_name_without_index() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "finish_reason": None,
+                    "delta": {"tool_calls": [{"id": "call_", "function": {"name": "get_"}}]},
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "delta": {"tool_calls": [{"id": "abc123", "function": {"name": "weather"}}]},
+                }
+            ]
+        },
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    tool_calls = assembled["choices"][0]["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "call_abc123"
+    assert tool_calls[0]["function"]["name"] == "get_weather"
+    assert callback._is_stranded_tool_calls(assembled) is False
+
+
+def test_assemble_streaming_does_not_duplicate_repeated_id_and_name() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "finish_reason": None,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"name": "func1"},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"name": "func1", "arguments": "{}"},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    tool_calls = assembled["choices"][0]["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "call_1"
+    assert tool_calls[0]["function"]["name"] == "func1"
+    assert tool_calls[0]["function"]["arguments"] == "{}"
+
+
+def test_assemble_streaming_tracks_arguments_only_chunk_without_index() -> None:
+    callback = _make_guardrail()
+    chunks = [
+        {
+            "choices": [
+                {
+                    "finish_reason": None,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"name": "func1", "arguments": '{"a":'},
+                            }
+                        ]
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "delta": {
+                        "tool_calls": [{"function": {"arguments": "1}"}}],
+                    },
+                }
+            ]
+        },
+    ]
+
+    assembled = callback._assemble_streaming_response(chunks)
+    tool_calls = assembled["choices"][0]["message"]["tool_calls"]
+    assert len(tool_calls) == 1
+    assert tool_calls[0]["id"] == "call_1"
+    assert tool_calls[0]["function"]["arguments"] == '{"a":1}'
+
+
+def test_find_matching_tool_call_prefers_id_over_shared_name() -> None:
+    callback = _make_guardrail()
+    tool_calls = {
+        0: {"id": "call_a", "name": "shared"},
+        1: {"id": "call_b", "name": "shared"},
+    }
+    assert callback._find_matching_tool_call_index(tool_calls, "call_b", "shared") == 1
 
 
 def test_assemble_streaming_empty_tool_calls_is_stranded() -> None:
@@ -840,6 +1330,11 @@ def test_config_uses_guardrails_and_applies_to_target_models() -> None:
 
     config = yaml.safe_load((ROOT / "config.yaml").read_text())
     assert "custom_callbacks" not in config
+    assert [deployment["model_name"] for deployment in config["model_list"]] == [
+        "testmodel1",
+        "testmodel2",
+        "testmodel3",
+    ]
 
     guardrails = config["guardrails"]
     matching = [g for g in guardrails if g.get("guardrail_name") == GUARDRAIL_NAME]

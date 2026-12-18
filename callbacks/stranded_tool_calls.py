@@ -79,6 +79,49 @@ class StrandedToolCallsCallback(CustomGuardrail):
         tc_name = self._field(func, "name") if func is not None else None
         return bool(tc_id and tc_name and str(tc_id).strip() and str(tc_name).strip())
 
+    def _merge_stream_fragment(self, current: Any, fragment: Any) -> Any:
+        """Append streaming ID/name fragments without duplicating repeated values."""
+        if not isinstance(fragment, str) or not fragment:
+            return current
+        if not isinstance(current, str) or not current:
+            return fragment
+        if fragment.startswith(current):
+            return fragment
+        if current.startswith(fragment):
+            return current
+        return current + fragment
+
+    def _find_matching_tool_call_index(
+        self,
+        tool_calls: dict[int, dict[str, Any]],
+        tc_id: Any,
+        name: Any,
+    ) -> int | None:
+        if not isinstance(tc_id, str) or not tc_id:
+            tc_id = None
+        if not isinstance(name, str) or not name:
+            name = None
+
+        def compatible(existing: Any, fragment: str) -> bool:
+            if not isinstance(existing, str) or not existing:
+                return False
+            return (
+                existing == fragment
+                or existing.startswith(fragment)
+                or fragment.startswith(existing)
+            )
+
+        if tc_id is not None:
+            for tool_index, entry in tool_calls.items():
+                if compatible(entry.get("id"), tc_id):
+                    return tool_index
+
+        if name is not None:
+            for tool_index, entry in tool_calls.items():
+                if compatible(entry.get("name"), name):
+                    return tool_index
+        return None
+
     def _is_stranded_tool_calls(self, response_obj: Any) -> bool:
         """
         Return True when any choice has a tool_calls/tool_use finish reason,
@@ -125,9 +168,7 @@ class StrandedToolCallsCallback(CustomGuardrail):
             logger.debug("Error in stranded detection: %s", exc)
             return False  # Detection errors must not block normal responses.
 
-    def _raise_stranded(
-        self, response: Any, request_data: dict | None, context: str
-    ) -> NoReturn:
+    def _raise_stranded(self, response: Any, request_data: dict | None, context: str) -> NoReturn:
         model = self._field(response, "model")
         if not model and isinstance(request_data, dict):
             model = request_data.get("model")
@@ -182,6 +223,8 @@ class StrandedToolCallsCallback(CustomGuardrail):
                         "content_parts": [],
                         "tool_calls": {},
                         "next_tool_index": 0,
+                        "last_tool_index": None,
+                        "no_index_tool_indices": [],
                     },
                 )
 
@@ -203,42 +246,49 @@ class StrandedToolCallsCallback(CustomGuardrail):
                         if text:
                             accumulator["content_parts"].append(text)
 
-                for tc in self._get_tool_calls_from_delta(delta) or []:
-                    idx = self._field(tc, "index")
+                tool_call_deltas = self._get_tool_calls_from_delta(delta) or []
+                for tool_position, tc in enumerate(tool_call_deltas):
+                    raw_idx = self._field(tc, "index")
                     tc_id = self._field(tc, "id")
+                    func = self._field(tc, "function")
+                    name = self._field(func, "name") if func is not None else None
                     tool_calls_by_index = accumulator["tool_calls"]
-                    if idx is None:
-                        existing_idx = next(
-                            (
-                                existing
-                                for existing, entry in tool_calls_by_index.items()
-                                if tc_id and entry.get("id") == tc_id
-                            ),
-                            None,
-                        )
-                        idx = (
-                            existing_idx
-                            if existing_idx is not None
-                            else accumulator["next_tool_index"]
-                        )
-                        if existing_idx is None:
-                            accumulator["next_tool_index"] += 1
-                    elif not isinstance(idx, int):
+
+                    parsed_idx: int | None = None
+                    if raw_idx is not None:
                         try:
-                            idx = int(idx)
+                            parsed_idx = int(raw_idx)
                         except (TypeError, ValueError):
+                            parsed_idx = None
+
+                    if parsed_idx is not None:
+                        idx = parsed_idx
+                    else:
+                        matched_idx = self._find_matching_tool_call_index(
+                            tool_calls_by_index, tc_id, name
+                        )
+                        if matched_idx is not None:
+                            idx = matched_idx
+                        elif (
+                            len(tool_call_deltas) == 1
+                            and accumulator["last_tool_index"] is not None
+                        ):
+                            idx = accumulator["last_tool_index"]
+                        elif tool_position < len(accumulator["no_index_tool_indices"]):
+                            idx = accumulator["no_index_tool_indices"][tool_position]
+                        else:
                             idx = accumulator["next_tool_index"]
                             accumulator["next_tool_index"] += 1
+                            accumulator["no_index_tool_indices"].append(idx)
 
+                    accumulator["last_tool_index"] = idx
                     entry = tool_calls_by_index.setdefault(idx, {})
                     if tc_id:
-                        entry["id"] = tc_id
+                        entry["id"] = self._merge_stream_fragment(entry.get("id"), tc_id)
 
-                    func = self._field(tc, "function")
                     if func is not None:
-                        name = self._field(func, "name")
                         if name:
-                            entry["name"] = name
+                            entry["name"] = self._merge_stream_fragment(entry.get("name"), name)
                         arguments = self._field(func, "arguments")
                         if arguments is not None:
                             previous = entry.get("arguments")

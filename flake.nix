@@ -87,6 +87,21 @@
             echo "All checks passed" > $out/result
           '';
 
+          package-test = pkgs.runCommandLocal "package-test" {
+            buildInputs = [
+              (pythonPackages.python.withPackages (ps: [
+                callback-python
+                ps.litellm
+                ps.pyyaml
+              ]))
+            ];
+          } ''
+            mkdir -p $out
+            cd $TMPDIR
+            STRANDED_TEST_USE_INSTALLED_PACKAGE=1 python3 ${self}/tests/test_stranded_tool_calls.py
+            echo "Installed package test passed" > $out/result
+          '';
+
           lint = pkgs.runCommandLocal "lint" {
             nativeBuildInputs = [ pythonPackages.ruff ];
           } ''

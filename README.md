@@ -81,7 +81,7 @@ router_settings:
   routing_strategy: "least-busy"
 
 model_list:
-  - model_name: "my/free-balance"
+  - model_name: "testmodel1"
     litellm_params:
       model: "orcarouter/deepseek/deepseek-v4.1-flash-1214"
       api_base: "https://api.orcarouter.ai/v1"
@@ -89,7 +89,7 @@ model_list:
       timeout: 60
       guardrails:
         - "stranded-tool-calls"
-  - model_name: "my/free-balance"
+  - model_name: "testmodel2"
     litellm_params:
       model: "orcarouter/glm-5.3-flash"
       api_base: "https://api.orcarouter.ai/v1"
@@ -97,7 +97,7 @@ model_list:
       timeout: 60
       guardrails:
         - "stranded-tool-calls"
-  - model_name: "my/free-balance"
+  - model_name: "testmodel3"
     litellm_params:
       model: "orcarouter/deepseek/deepseek-v4.1-flash-1214-free"
       api_base: "https://api.orcarouter.ai/v1"
@@ -106,6 +106,13 @@ model_list:
       guardrails:
         - "stranded-tool-calls"
 ```
+
+This matches the repository `config.yaml`, which defines three separate model
+groups (`testmodel1`, `testmodel2`, `testmodel3`). Each guarded deployment
+increments its own failure count when it returns a stranded response. For
+same-group failover, assign the same `model_name` to multiple deployments so
+Router retries can select another deployment in that group; for deterministic
+cross-group failover, configure `router_settings.fallbacks`.
 
 The custom guardrail path is resolved relative to the directory containing `config.yaml`. With `/etc/litellm/config.yaml`, LiteLLM loads `/etc/litellm/callbacks/stranded_tool_calls.py` and instantiates `StrandedToolCallsCallback`.
 
@@ -144,7 +151,14 @@ The test suite uses the real LiteLLM 1.108.0 Router and verifies:
 - `fail_calls` increments and cooldown follows the configured `allowed_fails` threshold.
 - A healthy response passes through without cooldown.
 - Without a top-level `guardrails` list, the guardrail does not run.
-- Streaming chunk assembly and detection behavior, including independent multiple-choice assembly by `choice.index`.
+- The LiteLLM Proxy loads `guardrails:` from YAML and applies the deployment
+  guardrail over HTTP for both cross-group fallback and same-group retry.
+- The Proxy rejects a stranded streaming response with HTTP 500 before emitting
+  SSE chunks, while a valid streaming tool call with split ID/name fragments
+  passes through to `[DONE]`.
+- Streaming chunk assembly and detection behavior, including independent
+  multiple-choice assembly by `choice.index`, split tool call ID/name
+  fragments, repeated full values, and index-less continuation chunks.
 - `config.yaml` registers the guardrail under `guardrails:` and attaches it to target deployments.
 
 Run with pytest or directly:
@@ -158,6 +172,11 @@ python tests/test_stranded_tool_calls.py
 
 The tests set `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing LiteLLM so they do not fetch the remote model cost map.
 
+The Proxy HTTP integration tests run when the LiteLLM proxy dependencies are
+installed (`pip install .[dev]`). They are skipped automatically in minimal
+environments that only provide the base LiteLLM package, such as the Nix source
+and package checks.
+
 ## Known Limitations
 
 ### Streaming does not trigger Router retry/fallback in LiteLLM 1.108.0
@@ -166,9 +185,20 @@ For streaming calls, LiteLLM 1.108.0's `_call_post_streaming_deployment_hook` ca
 
 Streaming detection must buffer the whole response before deciding, which increases time-to-first-token and memory usage in proportion to the response size. This is a deliberate trade-off for complete stranded-response detection.
 
+At the Proxy, because the iterator hook buffers the whole stream before yielding,
+a stranded streaming response is rejected with HTTP 500 before any SSE chunk is
+sent. Router-level retry/fallback still does not apply to streaming calls in
+LiteLLM 1.108.0.
+
 ### Same-group retries depend on cooldown and routing strategy
 
 With `routing_strategy: "least-busy"`, an unhealthy deployment may be selected again on retries until its failure count exceeds `allowed_fails` and it enters cooldown. Size `num_retries` and `allowed_fails` accordingly when relying on same-group retry rather than cross-group `fallbacks`.
+
+In the LiteLLM 1.108.0 Proxy, attempts within one HTTP request share
+`litellm_call_id`, so failure accounting can be de-duplicated across attempts in
+the same request. For deterministic same-request failover in the Proxy,
+configure `router_settings.fallbacks` across model groups, or use
+`allowed_fails: 0` when relying on same-group retry.
 
 ### Proxy request-body `guardrails` placement
 
